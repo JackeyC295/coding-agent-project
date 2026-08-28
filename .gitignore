@@ -11,3 +11,4 @@ dist/*
 !dist/LetsCoding/
 !dist/LetsCoding/**
 *.spec.bak
+release-assets/
