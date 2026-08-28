@@ -1,6 +1,9 @@
+import base64
 import json
+import mimetypes
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable
 
 from app.llm import OpenAICompatibleClient
@@ -43,8 +46,8 @@ class CodingAgent:
     on_event: Callable[[AgentEvent], None] | None = None
     should_stop: Callable[[], bool] | None = None
 
-    def run(self, task: str) -> str:
-        messages = self._initial_messages(task)
+    def run(self, task: str, image_paths: list[str] | None = None) -> str:
+        messages = self._initial_messages(task, image_paths or [])
         for step in range(1, self.config.max_steps + 1):
             if self.should_stop is not None and self.should_stop():
                 final = "任务已由用户停止。"
@@ -55,6 +58,8 @@ class CodingAgent:
             messages = self._trim_context(messages)
             raw = self.llm.chat(messages)
             self._emit("model", raw)
+            if self.llm.last_usage:
+                self._emit("usage", json.dumps(self.llm.last_usage, ensure_ascii=False))
 
             try:
                 decision = parse_model_json(raw)
@@ -96,18 +101,19 @@ class CodingAgent:
         self._emit("final", final)
         return final
 
-    def _initial_messages(self, task: str) -> list[dict[str, str]]:
+    def _initial_messages(self, task: str, image_paths: list[str]) -> list[dict]:
         tool_docs = "\n".join(
             f"- {spec.name}: {spec.description}; 参数: {json.dumps(spec.args_schema, ensure_ascii=False)}"
             for spec in self.tools.specs
         )
+        user_content = self._user_content(task, image_paths)
         return [
             {"role": "system", "content": SYSTEM_PROMPT + "\n可用工具：\n" + tool_docs},
-            {"role": "user", "content": task},
+            {"role": "user", "content": user_content},
         ]
 
-    def _trim_context(self, messages: list[dict[str, str]]) -> list[dict[str, str]]:
-        total = sum(len(message["content"]) for message in messages)
+    def _trim_context(self, messages: list[dict]) -> list[dict]:
+        total = sum(message_content_length(message.get("content", "")) for message in messages)
         if total <= self.config.max_context_chars:
             return messages
 
@@ -117,7 +123,30 @@ class CodingAgent:
             "role": "user",
             "content": "上下文过长，已保留最近步骤。继续根据最近观察推进任务；必要时重新读取文件。",
         }
+        first_user = messages[1] if len(messages) > 1 and has_image_content(messages[1].get("content")) else None
+        if first_user is not None and first_user not in tail:
+            return [system, first_user, summary, *tail]
         return [system, summary, *tail]
+
+    def _user_content(self, task: str, image_paths: list[str]):
+        if not image_paths:
+            return task
+
+        content = [
+            {
+                "type": "text",
+                "text": (
+                    task
+                    + "\n\n用户附加了图片。若当前模型支持视觉能力，请直接观察图片内容后回答；"
+                    "不要只根据本地文件名判断，也不要优先尝试 OCR 工具。"
+                ),
+            }
+        ]
+        for image_path in image_paths:
+            data_url = image_data_url(image_path)
+            if data_url:
+                content.append({"type": "image_url", "image_url": {"url": data_url}})
+        return content if len(content) > 1 else task
 
     def _emit(self, kind: str, message: str) -> None:
         if self.on_event is not None:
@@ -141,3 +170,38 @@ def parse_model_json(text: str) -> dict:
     if not isinstance(parsed, dict):
         raise ValueError("顶层 JSON 必须是对象")
     return parsed
+
+
+def image_data_url(path: str) -> str | None:
+    target = Path(path)
+    if not target.exists() or not target.is_file():
+        return None
+    mime_type = mimetypes.guess_type(str(target))[0] or "image/png"
+    try:
+        encoded = base64.b64encode(target.read_bytes()).decode("ascii")
+    except OSError:
+        return None
+    return f"data:{mime_type};base64,{encoded}"
+
+
+def message_content_length(content) -> int:
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        total = 0
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") == "text":
+                    total += len(str(item.get("text", "")))
+                elif item.get("type") == "image_url":
+                    total += 1024
+            else:
+                total += len(str(item))
+        return total
+    return len(str(content))
+
+
+def has_image_content(content) -> bool:
+    if not isinstance(content, list):
+        return False
+    return any(isinstance(item, dict) and item.get("type") == "image_url" for item in content)

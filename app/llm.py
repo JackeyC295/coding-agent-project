@@ -18,8 +18,11 @@ class LLMConfig:
     def from_env(cls) -> "LLMConfig":
         return cls(
             api_key=os.environ.get("CODING_AGENT_API_KEY", ""),
-            base_url=os.environ.get("CODING_AGENT_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
-            model=os.environ.get("CODING_AGENT_MODEL", "gpt-4o-mini"),
+            base_url=os.environ.get(
+                "CODING_AGENT_BASE_URL",
+                "https://api.mooerooster.cloud/v1/chat/completions",
+            ).rstrip("/"),
+            model=os.environ.get("CODING_AGENT_MODEL", "deepseek-chat"),
         )
 
 
@@ -30,8 +33,9 @@ class LLMError(RuntimeError):
 class OpenAICompatibleClient:
     def __init__(self, config: LLMConfig):
         self.config = config
+        self.last_usage: dict[str, int] = {}
 
-    def chat(self, messages: list[dict[str, str]]) -> str:
+    def chat(self, messages: list[dict[str, Any]]) -> str:
         if not self.config.api_key:
             raise LLMError(
                 "未设置 CODING_AGENT_API_KEY。请先在环境变量中配置 API key，再重启应用。"
@@ -64,6 +68,12 @@ class OpenAICompatibleClient:
 
         try:
             parsed = json.loads(raw)
+            usage = parsed.get("usage") or {}
+            self.last_usage = {
+                "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
+                "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
+                "total_tokens": int(usage.get("total_tokens", 0) or 0),
+            }
             return parsed["choices"][0]["message"]["content"]
         except (KeyError, IndexError, json.JSONDecodeError) as exc:
             raise LLMError(f"模型 API 响应格式无法解析: {raw[:1000]}") from exc

@@ -6,7 +6,7 @@ a = Analysis(
     ["main.py"],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[("assets/app_icon.png", "assets")],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -25,7 +25,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="CodingAgent",
+    name="LetsCoding",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -46,6 +46,5 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name="CodingAgent",
+    name="LetsCoding",
 )
-
