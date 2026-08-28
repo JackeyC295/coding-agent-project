@@ -6,8 +6,23 @@ import threading
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QFont, QIcon, QImage, QPageSize, QPagedPaintDevice, QPdfWriter, QPixmap, QTextDocument
+from PyQt6 import sip
+from PyQt6.QtCore import QEvent, QObject, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QImage,
+    QPageSize,
+    QPagedPaintDevice,
+    QPainter,
+    QPdfWriter,
+    QPalette,
+    QPixmap,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -29,6 +44,7 @@ from PyQt6.QtWidgets import (
     QSpinBox,
     QStatusBar,
     QTextBrowser,
+    QTextEdit,
     QStyle,
     QToolButton,
     QVBoxLayout,
@@ -74,6 +90,25 @@ def conversation_title(conversation: ConversationRecord) -> str:
 CONTEXT_CHAR_LIMIT = AgentConfig().max_context_chars
 
 
+def apply_dark_palette(app: QApplication) -> None:
+    app.setStyle("Fusion")
+    palette = QPalette()
+    palette.setColor(QPalette.ColorRole.Window, QColor("#11141a"))
+    palette.setColor(QPalette.ColorRole.WindowText, QColor("#eef2f8"))
+    palette.setColor(QPalette.ColorRole.Base, QColor("#181b22"))
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#202631"))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#232832"))
+    palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#f8fafc"))
+    palette.setColor(QPalette.ColorRole.Text, QColor("#eef2f8"))
+    palette.setColor(QPalette.ColorRole.Button, QColor("#252b35"))
+    palette.setColor(QPalette.ColorRole.ButtonText, QColor("#f8fafc"))
+    palette.setColor(QPalette.ColorRole.BrightText, QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#8b93a3"))
+    palette.setColor(QPalette.ColorRole.Highlight, QColor("#3b82f6"))
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+    app.setPalette(palette)
+
+
 def first_matching_snippet(conversation: ConversationRecord, needle: str, limit: int = 46) -> str:
     for message in conversation.messages:
         content = " ".join(message.content.split())
@@ -86,6 +121,14 @@ def first_matching_snippet(conversation: ConversationRecord, needle: str, limit:
         suffix = "..." if start + limit < len(content) else ""
         return f"{prefix}{snippet}{suffix}"
     return ""
+
+
+def first_matching_message(conversation: ConversationRecord, needle: str) -> tuple[int, str] | None:
+    for index, message in enumerate(conversation.messages):
+        content = " ".join(message.content.split())
+        if needle in content.lower():
+            return index, first_matching_snippet(conversation, needle)
+    return None
 
 
 class AgentWorker(QObject):
@@ -178,7 +221,7 @@ class AddModelDialog(QDialog):
 
 
 class SearchDialog(QDialog):
-    conversation_selected = pyqtSignal(str, str)
+    conversation_selected = pyqtSignal(str, str, int, str)
 
     def __init__(self, state: AppState, parent: QWidget | None = None):
         super().__init__(parent)
@@ -221,16 +264,18 @@ class SearchDialog(QDialog):
                 ).lower()
                 if needle not in haystack:
                     continue
-                snippet = first_matching_snippet(conversation, needle) or project.workspace
+                message_match = first_matching_message(conversation, needle)
+                message_index = message_match[0] if message_match else -1
+                snippet = (message_match[1] if message_match else "") or project.workspace
                 item = QListWidgetItem(f"{title}\n{snippet}")
-                item.setData(Qt.ItemDataRole.UserRole, (project.id, conversation.id))
+                item.setData(Qt.ItemDataRole.UserRole, (project.id, conversation.id, message_index, query.strip()))
                 self.results.addItem(item)
 
     def _select_item(self, item: QListWidgetItem) -> None:
         data = item.data(Qt.ItemDataRole.UserRole)
         if not data:
             return
-        self.conversation_selected.emit(data[0], data[1])
+        self.conversation_selected.emit(data[0], data[1], int(data[2]), str(data[3]))
         self.accept()
 
 
@@ -472,6 +517,7 @@ class MainWindow(QMainWindow):
         self.active_token_usage: dict[str, int] = {}
         self.active_log_box: QPlainTextEdit | None = None
         self.active_log_toggle: QToolButton | None = None
+        self.message_frames: list[QFrame] = []
 
         self.setWindowTitle("Lets coding")
         self.setWindowIcon(QIcon(str(resource_path("assets/app_icon.png"))))
@@ -703,6 +749,24 @@ class MainWindow(QMainWindow):
             }
             QListWidget::item { padding: 8px; border-radius: 6px; }
             QListWidget::item:selected { background: #252b35; color: #f9fafb; }
+            QDialog, QMessageBox {
+                background: #11141a;
+                color: #eef2f8;
+            }
+            QDialog QLabel, QMessageBox QLabel {
+                color: #eef2f8;
+                background: transparent;
+            }
+            QDialog QLabel#Muted, QMessageBox QLabel#qt_msgbox_label {
+                color: #c6cfdd;
+            }
+            QDialog QFrame {
+                background: transparent;
+            }
+            QMessageBox QPushButton {
+                min-width: 76px;
+                min-height: 30px;
+            }
             QLabel { color: #dce2eb; }
             QLabel#Muted { color: #8b93a3; }
             QLabel#ProjectTitle { font-size: 20px; font-weight: 700; }
@@ -726,6 +790,40 @@ class MainWindow(QMainWindow):
                 border-radius: 6px;
                 padding: 8px;
                 selection-background-color: #3b82f6;
+                selection-color: #ffffff;
+            }
+            QLineEdit[echoMode="2"] {
+                lineedit-password-character: 9679;
+            }
+            QLineEdit {
+                placeholder-text-color: #8b93a3;
+            }
+            QComboBox {
+                padding-right: 28px;
+            }
+            QComboBox::drop-down {
+                width: 28px;
+                border: 0;
+            }
+            QComboBox QAbstractItemView {
+                background: #181b22;
+                color: #eef2f8;
+                border: 1px solid #3a4250;
+                border-radius: 8px;
+                padding: 6px;
+                outline: 0;
+                selection-background-color: #263244;
+                selection-color: #ffffff;
+            }
+            QComboBox QAbstractItemView::item {
+                min-height: 30px;
+                padding: 7px 10px;
+                color: #eef2f8;
+            }
+            QComboBox QAbstractItemView::item:hover,
+            QComboBox QAbstractItemView::item:selected {
+                background: #263244;
+                color: #ffffff;
             }
             QPushButton, QToolButton {
                 background: #252b35;
@@ -758,6 +856,10 @@ class MainWindow(QMainWindow):
                 background: #171a21;
                 border: 1px solid #2a2f3a;
                 border-radius: 8px;
+            }
+            QFrame#MessageCard[searchMatch="true"] {
+                background: #202735;
+                border: 1px solid #f59e0b;
             }
             QFrame#AttachmentCard {
                 background: #1d222b;
@@ -897,10 +999,18 @@ class MainWindow(QMainWindow):
         dialog.conversation_selected.connect(self._open_search_result)
         dialog.exec()
 
-    def _open_search_result(self, project_id: str, conversation_id: str) -> None:
+    def _open_search_result(self, project_id: str, conversation_id: str, message_index: int, query: str) -> None:
+        is_current_conversation = (
+            self.state.active_project_id == project_id
+            and self.state.active_conversation_id == conversation_id
+        )
+        if is_current_conversation:
+            self._scroll_to_search_match(message_index, query)
+            return
         self.state.active_project_id = project_id
         self.state.active_conversation_id = conversation_id
-        self._save_and_refresh(load_conversation=True)
+        self._save_and_refresh(load_conversation=True, scroll_to_bottom=False)
+        self._scroll_to_search_match(message_index, query)
 
     def create_project(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "选择项目工作目录")
@@ -1010,11 +1120,95 @@ class MainWindow(QMainWindow):
         writer = QPdfWriter(str(target))
         writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
         writer.setResolution(96)
+        painter = QPainter(writer)
+        if not painter.isActive():
+            raise RuntimeError("无法创建 PDF 写入器。")
+        try:
+            self._paint_markdown_pdf(painter, writer, markdown)
+        finally:
+            painter.end()
 
-        document = QTextDocument()
-        document.setDefaultFont(QFont("Microsoft YaHei", 11))
-        document.setMarkdown(markdown)
-        document.print(writer)
+    def _paint_markdown_pdf(self, painter: QPainter, writer: QPdfWriter, markdown: str) -> None:
+        margin = 72
+        footer_height = 32
+        page_width = writer.width()
+        page_height = writer.height()
+        content_width = page_width - margin * 2
+        bottom_limit = page_height - margin - footer_height
+        y = margin
+        page_number = 1
+
+        def draw_footer() -> None:
+            painter.save()
+            painter.setPen(QColor("#5f6b7a"))
+            painter.setFont(QFont("Microsoft YaHei", 9))
+            painter.drawText(QRectF(margin, page_height - margin, content_width, footer_height), Qt.AlignmentFlag.AlignRight, str(page_number))
+            painter.restore()
+
+        def new_page() -> None:
+            nonlocal y, page_number
+            draw_footer()
+            writer.newPage()
+            page_number += 1
+            y = margin
+
+        for raw_line in markdown.splitlines():
+            line = raw_line.rstrip()
+            if not line:
+                y += 12
+                if y > bottom_limit:
+                    new_page()
+                continue
+
+            if line == "---":
+                if y + 18 > bottom_limit:
+                    new_page()
+                painter.save()
+                painter.setPen(QColor("#d7dde7"))
+                painter.drawLine(margin, int(y + 8), margin + content_width, int(y + 8))
+                painter.restore()
+                y += 24
+                continue
+
+            font = QFont("Microsoft YaHei", 11)
+            color = QColor("#111827")
+            display = line
+            if line.startswith("# "):
+                font.setPointSize(20)
+                font.setBold(True)
+                display = line[2:].strip()
+                y += 8
+            elif line.startswith("## "):
+                font.setPointSize(15)
+                font.setBold(True)
+                display = line[3:].strip()
+                y += 6
+            elif line.startswith("- "):
+                display = "• " + line[2:].strip()
+            elif line.startswith("    ") or line.startswith("```"):
+                font = QFont("Consolas", 10)
+                color = QColor("#1f2937")
+
+            painter.setFont(font)
+            painter.setPen(color)
+            metrics = QFontMetrics(font)
+            rect = metrics.boundingRect(
+                QRectF(0, 0, content_width, 10000).toRect(),
+                int(Qt.TextFlag.TextWordWrap),
+                display,
+            )
+            block_height = max(metrics.height(), rect.height()) + 8
+            if y + block_height > bottom_limit and y > margin:
+                new_page()
+
+            painter.drawText(
+                QRectF(margin, y, content_width, block_height),
+                int(Qt.TextFlag.TextWordWrap),
+                display,
+            )
+            y += block_height
+
+        draw_footer()
 
     def _conversation_export_markdown(self, project: ProjectRecord, conversation: ConversationRecord) -> str:
         model = self._selected_model()
@@ -1197,7 +1391,7 @@ class MainWindow(QMainWindow):
         if kind == "usage":
             self._refresh_usage_label()
 
-    def _load_active_conversation(self) -> None:
+    def _load_active_conversation(self, scroll_to_bottom: bool = True) -> None:
         project = self._active_project()
         conversation = self._active_conversation()
         self._clear_messages()
@@ -1218,12 +1412,14 @@ class MainWindow(QMainWindow):
         for message in conversation.messages:
             self._add_message_widget(message)
         self.messages_layout.addStretch(1)
-        self._scroll_messages_to_bottom()
+        if scroll_to_bottom:
+            self._scroll_messages_to_bottom()
         self._refresh_context_indicator()
 
     def _add_message_widget(self, message: MessageRecord) -> None:
         frame = QFrame()
         frame.setObjectName("MessageCard")
+        frame.setProperty("searchMatch", False)
         frame_layout = QVBoxLayout()
         frame.setLayout(frame_layout)
 
@@ -1264,6 +1460,7 @@ class MainWindow(QMainWindow):
                     self.active_log_toggle = toggle
 
         self.messages_layout.addWidget(frame)
+        self.message_frames.append(frame)
 
     def _answer_body_widget(self, content: str) -> QWidget:
         wrapper = QWidget()
@@ -1334,11 +1531,75 @@ class MainWindow(QMainWindow):
     def _clear_messages(self) -> None:
         self.active_log_box = None
         self.active_log_toggle = None
+        self.message_frames = []
         while self.messages_layout.count():
             item = self.messages_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+
+    def _scroll_to_search_match(self, message_index: int, query: str) -> None:
+        def locate() -> None:
+            if 0 <= message_index < len(self.message_frames):
+                frame = self.message_frames[message_index]
+                if self._qt_object_deleted(frame):
+                    return
+                self.messages_area.ensureWidgetVisible(frame, 0, 24)
+                self._highlight_search_match(frame, query)
+                return
+            bar = self.messages_area.verticalScrollBar()
+            bar.setValue(bar.minimum())
+
+        QTimer.singleShot(120, locate)
+
+    def _highlight_search_match(self, frame: QFrame, query: str) -> None:
+        if self._qt_object_deleted(frame):
+            return
+        frame.setProperty("searchMatch", True)
+        self._repolish(frame)
+        self._set_text_highlights(frame, query)
+
+        def clear() -> None:
+            if self._qt_object_deleted(frame):
+                return
+            frame.setProperty("searchMatch", False)
+            self._repolish(frame)
+            self._set_text_highlights(frame, "")
+
+        QTimer.singleShot(5000, clear)
+
+    def _set_text_highlights(self, root: QWidget, query: str) -> None:
+        if self._qt_object_deleted(root):
+            return
+        editors = root.findChildren(QTextEdit) + root.findChildren(QPlainTextEdit)
+        for editor in editors:
+            if self._qt_object_deleted(editor):
+                continue
+            selections: list[QTextEdit.ExtraSelection] = []
+            if query:
+                cursor = QTextCursor(editor.document())
+                fmt = QTextCharFormat()
+                fmt.setBackground(QColor("#f59e0b"))
+                fmt.setForeground(QColor("#111827"))
+                while True:
+                    cursor = editor.document().find(query, cursor)
+                    if cursor.isNull():
+                        break
+                    selection = QTextEdit.ExtraSelection()
+                    selection.cursor = cursor
+                    selection.format = fmt
+                    selections.append(selection)
+            editor.setExtraSelections(selections)
+
+    def _repolish(self, widget: QWidget) -> None:
+        if self._qt_object_deleted(widget):
+            return
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+        widget.update()
+
+    def _qt_object_deleted(self, widget: QObject) -> bool:
+        return sip.isdeleted(widget)
 
     def _scroll_messages_to_bottom(self) -> None:
         def scroll_once() -> None:
@@ -1745,12 +2006,12 @@ class MainWindow(QMainWindow):
     def _make_title(self, text: str, limit: int = 12) -> str:
         return short_title(text, limit)
 
-    def _save_and_refresh(self, load_conversation: bool = True) -> None:
+    def _save_and_refresh(self, load_conversation: bool = True, scroll_to_bottom: bool = True) -> None:
         self.store.save(self.state)
         self._refresh_project_list()
         self._refresh_model_selector()
         if load_conversation:
-            self._load_active_conversation()
+            self._load_active_conversation(scroll_to_bottom=scroll_to_bottom)
         else:
             self._refresh_context_indicator()
         self._refresh_status()
@@ -1767,6 +2028,7 @@ class MainWindow(QMainWindow):
 
 def main() -> None:
     app = QApplication(sys.argv)
+    apply_dark_palette(app)
     app.setApplicationName("Lets coding")
     app.setWindowIcon(QIcon(str(resource_path("assets/app_icon.png"))))
 

@@ -1,4 +1,5 @@
 import base64
+from io import BytesIO
 import json
 import mimetypes
 import re
@@ -8,6 +9,13 @@ from typing import Callable
 
 from app.llm import OpenAICompatibleClient
 from app.tools import LocalTools, ToolError
+
+
+MAX_IMAGE_DATA_URL_BYTES = 512 * 1024
+MAX_IMAGE_BINARY_BYTES = int(MAX_IMAGE_DATA_URL_BYTES * 0.72)
+MAX_IMAGE_SIDE = 1280
+MIN_IMAGE_SIDE = 320
+JPEG_QUALITIES = (85, 75, 65, 55, 45)
 
 
 SYSTEM_PROMPT = """你是一个本地运行的 coding agent。你可以通过工具读写文件、搜索文本、执行命令，完成用户交给你的编程任务。
@@ -176,12 +184,52 @@ def image_data_url(path: str) -> str | None:
     target = Path(path)
     if not target.exists() or not target.is_file():
         return None
-    mime_type = mimetypes.guess_type(str(target))[0] or "image/png"
-    try:
-        encoded = base64.b64encode(target.read_bytes()).decode("ascii")
-    except OSError:
+    image_bytes, mime_type = compressed_image_bytes(target)
+    if image_bytes is None:
         return None
+    encoded = base64.b64encode(image_bytes).decode("ascii")
     return f"data:{mime_type};base64,{encoded}"
+
+
+def compressed_image_bytes(path: Path) -> tuple[bytes | None, str]:
+    try:
+        original = path.read_bytes()
+    except OSError:
+        return None, "image/jpeg"
+
+    mime_type = mimetypes.guess_type(str(path))[0] or "image/png"
+    if len(original) <= MAX_IMAGE_BINARY_BYTES and mime_type in {"image/jpeg", "image/png", "image/webp"}:
+        return original, mime_type
+
+    try:
+        from PIL import Image
+    except ImportError:
+        return original, mime_type
+
+    try:
+        with Image.open(path) as image:
+            image = image.convert("RGB")
+            width, height = image.size
+            side = min(max(width, height), MAX_IMAGE_SIDE)
+            while side >= MIN_IMAGE_SIDE:
+                candidate = image.copy()
+                scale = side / max(width, height)
+                if scale < 1:
+                    candidate = candidate.resize((max(1, int(width * scale)), max(1, int(height * scale))))
+                for quality in JPEG_QUALITIES:
+                    output = BytesIO()
+                    candidate.save(output, format="JPEG", quality=quality, optimize=True)
+                    data = output.getvalue()
+                    if len(data) <= MAX_IMAGE_BINARY_BYTES:
+                        return data, "image/jpeg"
+                side = int(side * 0.75)
+
+            output = BytesIO()
+            image.thumbnail((MIN_IMAGE_SIDE, MIN_IMAGE_SIDE))
+            image.save(output, format="JPEG", quality=40, optimize=True)
+            return output.getvalue(), "image/jpeg"
+    except OSError:
+        return original, mime_type
 
 
 def message_content_length(content) -> int:
